@@ -59,6 +59,7 @@ class FakeLedger(IngestLedger):
 class FakeReplacer:
     def __init__(self, refuse=False):
         self.calls = []
+        self.emptied = []
         self.refuse = refuse
 
     def replace_partition(self, spec, rows, provenance):
@@ -66,6 +67,9 @@ class FakeReplacer:
             raise pr.ReplaceRefused("refused: test")
         self.calls.append((spec.report_type, rows[0]["report_date"], len(rows), provenance["report_id"]))
         return len(rows)
+
+    def empty_partition(self, spec, report_date, report_id, load_source, max_rows):
+        self.emptied.append((spec.report_type, report_date, report_id, max_rows))
 
 
 def loaded_row(rid, job, day, created):
@@ -153,6 +157,152 @@ def test_header_only_over_populated_day_is_a_conflict(caplog):
     assert replacer.calls == [] and s.header_only_conflict == 1
     assert ledger.marks[0][:2] == ("ho", "header_only_conflict")
     assert any("Reporting header-only report supersedes populated day" in r.getMessage() for r in caplog.records)
+
+
+# --- a sparse (playlist) day revised to empty ------------------------------------
+
+PLAYLIST_HDR = (",".join(SPECS["playlist_basic_a2"].dimensions + SPECS["playlist_basic_a2"].metrics) + "\n").encode()
+
+
+def make_playlist_revision(rows_held, replacer=None, older_status="loaded"):
+    """A populated playlist day whose newer generation is header-only."""
+    old = ref("old", "2026-12-24", "2026-12-26T01:36:07", job="job-pl", rtype="playlist_basic_a2")
+    ho = ref("ho", "2026-12-24", "2026-12-28T10:54:39", job="job-pl", rtype="playlist_basic_a2")
+    state = {"old": dict(loaded_row("old", "job-pl", "2026-12-24", "2026-12-26T01:36:07"), status=older_status)}
+    ledger = FakeLedger(state=state, partition_counts={"2026-12-24": rows_held})
+    client = FakeClient([{"id": "job-pl", "reportTypeId": "playlist_basic_a2", "name": "pl"}],
+                        {"job-pl": [old, ho]}, {"ho": PLAYLIST_HDR})
+    replacer = replacer or FakeReplacer()
+    return ReportingLoader(client, replacer, ledger, "p.ds", archive=None), ledger, replacer
+
+
+def conflict_logs(caplog):
+    return [r.getMessage() for r in caplog.records if reporting_loader.HEADER_ONLY_CONFLICT_LOG in r.getMessage()]
+
+
+def test_sparse_playlist_day_revised_to_empty_is_applied_without_alerting(caplog):
+    loader, ledger, replacer = make_playlist_revision(rows_held=1)
+    with caplog.at_level("INFO"):
+        s = loader.run()
+    assert replacer.emptied == [("playlist_basic_a2", "2026-12-24", "ho", reporting_loader.MAX_SPARSE_EMPTY_ROWS)]
+    assert s.header_only == 1 and s.emptied == 1 and s.header_only_conflict == 0 and s.failed == 0
+    assert conflict_logs(caplog) == []
+    assert any(r.getMessage().startswith(reporting_loader.SPARSE_EMPTIED_LOG) for r in caplog.records)
+    # Only the retryable pending row is written here; the transaction itself promotes it.
+    assert [m[:2] for m in ledger.marks] == [("ho", "failed")]
+
+
+@pytest.mark.parametrize("rows_held, applied", [
+    (reporting_loader.MAX_SPARSE_EMPTY_ROWS, True), (reporting_loader.MAX_SPARSE_EMPTY_ROWS + 1, False)])
+def test_playlist_day_above_the_row_cap_is_still_held_and_alerted(rows_held, applied, caplog):
+    loader, _, replacer = make_playlist_revision(rows_held=rows_held)
+    with caplog.at_level("WARNING"):
+        s = loader.run()
+    assert bool(replacer.emptied) is applied
+    assert s.header_only_conflict == (0 if applied else 1) and bool(conflict_logs(caplog)) is not applied
+
+
+def test_channel_day_of_one_row_revised_to_empty_is_still_held_and_alerted(caplog):
+    ho = ref("ho", "2026-08-31", "2026-09-06T07:39:00")
+    ledger = FakeLedger(state={"new": loaded_row("new", "job-reach", "2026-08-31", "2026-09-05T07:39:00")},
+                        partition_counts={"2026-08-31": 1})
+    loader, _, _, replacer = make([ho], {"ho": HDR.encode()}, ledger=ledger)
+    with caplog.at_level("WARNING"):
+        s = loader.run()
+    assert replacer.emptied == [] and s.header_only_conflict == 1 and conflict_logs(caplog)
+
+
+def test_playlist_rows_with_no_loaded_generation_are_held(caplog):
+    loader, _, replacer = make_playlist_revision(rows_held=1, older_status="superseded")
+    with caplog.at_level("WARNING"):
+        s = loader.run()
+    assert replacer.emptied == [] and s.header_only_conflict == 1 and conflict_logs(caplog)
+
+
+@pytest.mark.parametrize("error", [pr.ReplaceRefused("refused: x"),
+                                   RuntimeError("503 backendError?access_token=private-value")])
+def test_failed_sparse_empty_stays_a_conflict_and_alerts(error, caplog):
+    class Boom(FakeReplacer):
+        def empty_partition(self, *a):
+            raise error
+
+    loader, ledger, _ = make_playlist_revision(rows_held=1, replacer=Boom())
+    with caplog.at_level("WARNING"):
+        s = loader.run()
+    assert s.header_only_conflict == 1 and s.emptied == 0 and s.header_only == 0
+    assert ledger.marks[-1][:2] == ("ho", "header_only_conflict")
+    assert len(conflict_logs(caplog)) == 1 and "private-value" not in caplog.text
+
+
+def test_killed_or_contended_sparse_empty_is_retried_by_the_next_run(caplog):
+    class Contended(FakeReplacer):
+        def empty_partition(self, *a):
+            raise pr.ConcurrentRunDetected("concurrent update")
+
+    loader, ledger, _ = make_playlist_revision(rows_held=1, replacer=Contended())
+    with caplog.at_level("WARNING"):
+        s = loader.run()
+    assert s.concurrency_deferred == 1 and s.header_only_conflict == 0
+    assert [m[:2] for m in ledger.marks] == [("ho", "failed")], "must be left in a status the next run retries"
+
+    loader, ledger, replacer = make_playlist_revision(rows_held=1)
+    ledger.state["ho"] = dict(loaded_row("ho", "job-pl", "2026-12-24", "2026-12-28T10:54:39"), status="failed")
+    s = loader.run()
+    assert len(replacer.emptied) == 1 and s.emptied == 1
+
+
+def test_sparse_empty_that_committed_but_lost_its_response_is_not_a_conflict(caplog):
+    loader, ledger, _ = make_playlist_revision(rows_held=1)
+
+    class LostResponse(FakeReplacer):
+        def empty_partition(self, *a):
+            ledger.partition_counts["2026-12-24"] = 0
+            raise pr.ReplaceRefused("refused: no ledger row in the required status")
+
+    loader.replacer = LostResponse()
+    with caplog.at_level("WARNING"):
+        s = loader.run()
+    assert s.emptied == 1 and s.header_only_conflict == 0 and conflict_logs(caplog) == []
+    assert [m[1] for m in ledger.marks] == ["failed"], "the committed header_only row must not be overwritten"
+
+
+def test_held_conflict_alerts_before_it_is_ledgered(caplog):
+    ho = ref("ho", "2026-08-31", "2026-09-06T07:39:00")
+
+    class LostMark(FakeLedger):
+        def mark(self, *a, **kw):
+            raise RuntimeError("response lost")
+
+    ledger = LostMark(state={"new": loaded_row("new", "job-reach", "2026-08-31", "2026-09-05T07:39:00")},
+                      partition_counts={"2026-08-31": 121})
+    loader, *_ = make([ho], {"ho": HDR.encode()}, ledger=ledger)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError):
+        loader.run()
+    assert conflict_logs(caplog)
+
+
+def test_only_playlist_types_are_sparse():
+    assert {t for t, spec in SPECS.items() if spec.is_sparse} == {t for t in SPECS if t.startswith("playlist_")}
+
+
+def test_empty_partition_runs_the_guarded_script_with_every_parameter_bound():
+    import re
+    seen = {}
+
+    class C:
+        def query(self, sql, job_config=None):
+            seen["sql"], seen["params"] = sql, {p.name: p.value for p in job_config.query_parameters}
+
+            class R:
+                def result(self): return []
+            return R()
+
+    pr.StagedTransactionalReplacer(C(), "p.ds", "UC1").empty_partition(
+        SPECS["playlist_basic_a2"], "2026-12-24", "ho", "cron", 10)
+    script = "\n".join(ln for ln in seen["sql"].splitlines() if "@@" not in ln)
+    assert set(re.findall(r"@(\w+)", script)) == set(seen["params"])
+    assert seen["params"]["max_rows"] == 10
+    assert seen["sql"].index("removed > @max_rows") < seen["sql"].index("DELETE FROM `p.ds.reporting_playlist_basic_a2`")
 
 
 def test_schema_drift_is_a_failure_not_a_load():

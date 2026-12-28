@@ -29,8 +29,9 @@ first. They raise AlreadyLoaded so the loader can count them as skipped and leav
 winning run's ledger row alone.
 
 A newer generation that is header-only does NOT block loading an older populated one:
-a header-only report never replaces populated data (see reporting_loader), so loading
-the populated generation is one of the two legitimate resolutions of that conflict.
+outside the narrow sparse-type case in reporting_loader, a header-only report never
+replaces populated data, so loading the populated generation is one of the two legitimate
+resolutions of that conflict. The other is empty_replace_script below.
 
 DDL is not allowed inside a transaction, which is why the work table is created and
 filled beforehand and dropped afterwards. Its name carries a per-call random suffix so
@@ -74,6 +75,9 @@ class ConcurrentRunDetected(RuntimeError):
 
 class PartitionReplacer(Protocol):
     def replace_partition(self, spec: ReportSpec, rows: list[dict[str, Any]], provenance: dict[str, Any]) -> int: ...
+
+    def empty_partition(self, spec: ReportSpec, report_date: str, report_id: str, load_source: str,
+                        max_rows: int) -> None: ...
 
 
 def _schema_for(spec: ReportSpec) -> list[bigquery.SchemaField]:
@@ -143,6 +147,44 @@ BEGIN
           @csv_bytes, @content_sha256, @gcs_uri, @load_source, CURRENT_TIMESTAMP(), NULL);
 
   COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+  RAISE USING MESSAGE = @@error.message;
+END;
+"""
+
+
+def empty_replace_script(dataset_ref: str, table: str) -> str:
+    """One transaction: verify the ledger row, delete the partition, supersede, promote.
+
+    Shared by the loader (sparse types only, always with a row cap, @held_status `failed`)
+    and by setup/backfill_reporting.py --allow-empty-replace (a person confirmed it, no
+    cap, @held_status `header_only_conflict`).
+    """
+    ledger = f"`{dataset_ref}.{LEDGER_TABLE}`"
+    return f"""
+BEGIN
+  DECLARE removed INT64;
+  BEGIN TRANSACTION;
+  UPDATE `{dataset_ref}.pipeline_write_mutex_reporting`
+  SET touched_at = CURRENT_TIMESTAMP()
+  WHERE mutex_name = 'reporting';
+  ASSERT @@row_count = 1 AS 'refused: reporting pipeline write mutex must contain exactly one row';
+  IF NOT EXISTS (SELECT 1 FROM {ledger} WHERE report_id = @report_id AND report_type = @report_type
+                 AND report_date = @report_date AND status = @held_status) THEN
+    RAISE USING MESSAGE = 'refused: no ledger row in the required status for that report id, type and date';
+  END IF;
+  SET removed = (SELECT COUNT(*) FROM `{dataset_ref}.{table}` WHERE report_date = @report_date);
+  IF @max_rows IS NOT NULL AND removed > @max_rows THEN
+    RAISE USING MESSAGE = 'refused: the partition holds more rows than an automatic empty replace may remove';
+  END IF;
+  DELETE FROM `{dataset_ref}.{table}` WHERE report_date = @report_date;
+  UPDATE {ledger} SET status = 'superseded', error = NULL
+  WHERE report_type = @report_type AND report_date = @report_date AND status = 'loaded';
+  UPDATE {ledger} SET status = 'header_only', error = NULL, load_source = @load_source, ingested_at = CURRENT_TIMESTAMP()
+  WHERE report_id = @report_id;
+  COMMIT TRANSACTION;
+  SELECT removed AS rows_removed;
 EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
   RAISE USING MESSAGE = @@error.message;
@@ -236,6 +278,18 @@ class StagedTransactionalReplacer:
             self._drop(work_table)
         logger.info(f"Replaced {spec.table} partition {report_date} with {len(rows)} rows (report {provenance['report_id']})")
         return len(rows)
+
+    def empty_partition(self, spec: ReportSpec, report_date: str, report_id: str, load_source: str,
+                        max_rows: int) -> None:
+        """Apply a header-only revision. The report must already be ledgered `failed` (pending)."""
+        self._run_with_retries(empty_replace_script(self.dataset_ref, spec.table), [
+            bigquery.ScalarQueryParameter("report_id", "STRING", report_id),
+            bigquery.ScalarQueryParameter("report_type", "STRING", spec.report_type),
+            bigquery.ScalarQueryParameter("report_date", "DATE", report_date),
+            bigquery.ScalarQueryParameter("load_source", "STRING", load_source),
+            bigquery.ScalarQueryParameter("max_rows", "INT64", max_rows),
+            bigquery.ScalarQueryParameter("held_status", "STRING", "failed"),
+        ])
 
     def _run_with_retries(self, script: str, params: list[Any]) -> None:
         job_config = bigquery.QueryJobConfig(

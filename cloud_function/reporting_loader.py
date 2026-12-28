@@ -10,10 +10,16 @@ Per report day only the newest createTime is loaded; older generations are ledge
 `skipped_older` without being downloaded (a failed older generation is re-ledgered too,
 so it does not stay `failed` forever). A day already loaded from an equal-or-newer
 generation is skipped. Every downloaded body is written to the GCS archive before it is
-parsed, so the archive is continuous. Header-only reports are ledgered and never delete;
-a header-only report that would supersede a populated day, or that arrives while an
-older populated generation of the same day was never loaded, is ledgered as a conflict
-and logged at WARNING for the alert to catch.
+parsed, so the archive is continuous. A header-only report that would supersede a
+populated day, or that arrives while an older populated generation of the same day was
+never loaded, is ledgered as a conflict, deletes nothing, and is logged at WARNING for the
+alert to catch.
+
+One exception: YouTube withdraws views after the fact, and on a
+playlist report that can take a day from one row to none. For those sparse types a loaded
+day of at most MAX_SPARSE_EMPTY_ROWS rows is emptied in one transaction, like any other
+newest-wins revision. The report is ledgered `failed` until that commits, so a run killed
+part way is retried; if the transaction is refused, the day becomes a conflict and alerts.
 
 Every per-report failure, whatever raised it, is ledgered as `failed` and the run
 continues; only listing failures abort a run.
@@ -40,6 +46,9 @@ from youtube_reporting_api import ReportRef, YouTubeReportingClient, newest_per_
 logger = logging.getLogger(__name__)
 
 HEADER_ONLY_CONFLICT_LOG = "Reporting header-only report supersedes populated day"
+SPARSE_EMPTIED_LOG = "Reporting sparse day revised to empty"
+# Playlist days normally hold 1 to 8 rows; the outliers seen (44 and 90) should reach a person.
+MAX_SPARSE_EMPTY_ROWS = 10
 BUDGET_DEFERRED_LOG = "Reporting work budget exhausted"
 CONCURRENCY_DEFERRED_LOG = "Reporting transaction contention deferred remaining work"
 TERMINAL_OK = ("loaded", "header_only", "header_only_conflict")
@@ -52,6 +61,7 @@ class RunSummary:
     rows: int = 0
     header_only: int = 0
     header_only_conflict: int = 0
+    emptied: int = 0
     superseded: int = 0
     skipped_older: int = 0
     skipped_current: int = 0
@@ -316,6 +326,11 @@ class ReportingLoader:
         if not rows:
             conflict = self._header_only_conflict(ref, spec, state)
             if conflict:
+                if self._apply_sparse_empty(ref, spec, state, meta):
+                    summary.header_only += 1
+                    summary.emptied += 1
+                    return
+                # Alert first: once ledgered, a conflict is terminal and no later run mentions it.
                 summary.header_only_conflict += 1
                 logger.warning(f"{HEADER_ONLY_CONFLICT_LOG}: {spec.table} {ref.report_date}: {conflict}. Partition left untouched.")
                 self.ledger.mark(ref, "header_only_conflict", row_count=0, error=conflict, **meta)
@@ -349,12 +364,34 @@ class ReportingLoader:
         state[ref.report_id] = {"status": "loaded", "job_id": ref.job_id, "report_date": ref.report_date,
                                 "report_create_time": ref.create_time}
 
+    def _apply_sparse_empty(self, ref: ReportRef, spec: ReportSpec, state: dict[str, dict[str, Any]],
+                            meta: dict[str, Any]) -> bool:
+        """Empty a small sparse day whose newest generation is header-only. False means a person decides."""
+        if not spec.is_sparse or self.ledger.loaded_generation(state, ref.job_id, ref.report_date) is None:
+            return False
+        held = self.ledger.partition_row_count(self.dataset_ref, spec, ref.report_date)
+        if not 0 < held <= MAX_SPARSE_EMPTY_ROWS:
+            return False
+        self.ledger.mark(ref, "failed", row_count=0, error="automatic empty of a sparse day did not finish", **meta)
+        try:
+            self.replacer.empty_partition(spec, ref.report_date, ref.report_id, self.load_source, MAX_SPARSE_EMPTY_ROWS)
+        except ConcurrentRunDetected:
+            raise  # run() stops here, and the failed ledger row makes the next run retry
+        except Exception as e:  # noqa: BLE001 - anything else goes to a person, unless it did commit
+            logger.warning(f"could not empty {spec.table} {ref.report_date}: {type(e).__name__}: {redact(str(e))}")
+            if self.ledger.partition_row_count(self.dataset_ref, spec, ref.report_date) > 0:
+                return False
+            # Rows gone under our lease: the commit landed and only its response was lost.
+        logger.info(f"{SPARSE_EMPTIED_LOG}: {spec.table} {ref.report_date}: removed {held} rows (report {ref.report_id})")
+        return True
+
     def _header_only_conflict(self, ref: ReportRef, spec: ReportSpec, state: dict[str, dict[str, Any]]) -> str | None:
         """Why a header-only report must not be accepted as the day's truth, or None.
 
         Two cases: the table already holds rows for the day; or an older generation of the
         day was never loaded and turns out to be populated (downloaded to check, since the
-        newest-wins rule skipped it). Either way a human decides; see backfill_reporting.py.
+        newest-wins rule skipped it). A human decides (see backfill_reporting.py), except for
+        the small sparse days _apply_sparse_empty handles.
         """
         existing = self.ledger.partition_row_count(self.dataset_ref, spec, ref.report_date)
         if existing > 0:
