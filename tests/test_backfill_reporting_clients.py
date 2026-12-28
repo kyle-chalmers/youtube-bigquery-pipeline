@@ -79,10 +79,19 @@ def test_archive_client_filters_and_downloads_raw_then_inflates():
 
 def test_empty_replace_script_validates_before_deleting():
     script = br.empty_replace_script("p.ds", "reporting_channel_reach_basic_a1")
-    assert script.index("status = 'header_only_conflict'") < script.index("DELETE FROM `p.ds.reporting_channel_reach_basic_a1`")
+    assert script.index("status = @held_status") < script.index("DELETE FROM `p.ds.reporting_channel_reach_basic_a1`")
     assert "BEGIN TRANSACTION" in script and "ROLLBACK TRANSACTION" in script and "rows_removed" in script
     assert "UPDATE `p.ds.pipeline_write_mutex_reporting`" in script
     assert "ASSERT @@row_count = 1" in script
+
+
+def test_dry_run_replacer_covers_every_replacer_method(capsys):
+    from partition_replacer import PartitionReplacer
+    from report_specs import SPECS
+    methods = [m for m in vars(PartitionReplacer) if not m.startswith("_")]
+    assert "empty_partition" in methods and all(hasattr(br.DryReplacer, m) for m in methods)
+    br.DryReplacer().empty_partition(SPECS["playlist_basic_a2"], "2026-12-24", "ho", "cron", 10)
+    assert "would EMPTY reporting_playlist_basic_a2 2026-12-24" in capsys.readouterr().out
 
 
 def test_only_report_restricts_to_one_report_id():

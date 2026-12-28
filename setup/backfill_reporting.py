@@ -17,10 +17,12 @@ GCS archive, which needs no YouTube credentials at all.
 of the API, so it works with OAuth broken or a job deleted; the newest-createTime rule and
 every in-transaction assertion apply unchanged. --report-id loads exactly one report file,
 bypassing newest-generation selection in Python; the SQL guard still refuses an older
-generation when a newer one is loaded. --allow-empty-replace is the ONLY way a populated
-day is replaced by a header-only report: it requires the header-only report's id, checks
-that report is ledgered as header_only_conflict, and runs the delete and the ledger
-changes in one transaction, printing the row count it removed.
+generation when a newer one is loaded. --allow-empty-replace replaces a populated day with
+a header-only report. The loader, scheduled or run from here, does that by itself only for
+a playlist day of at most MAX_SPARSE_EMPTY_ROWS rows; every other case needs this flag. It
+requires the header-only report's id, checks that report is ledgered as
+header_only_conflict, and runs the delete and the ledger changes in one transaction,
+printing the row count it removed.
 
 Rows are tagged load_source=backfill_YYYYMMDD unless --load-source is given. Requires
 GCP_PROJECT (or the active gcloud project) and YOUTUBE_CHANNEL_ID; OAuth secrets only when
@@ -38,8 +40,8 @@ from google.cloud import bigquery, storage
 import _bootstrap  # noqa: F401  (adds cloud_function/ to sys.path)
 
 # isort: split   (everything below needs _bootstrap to have run first)
-from partition_replacer import StagedTransactionalReplacer
-from report_specs import LEDGER_TABLE, SPECS
+from partition_replacer import StagedTransactionalReplacer, empty_replace_script
+from report_specs import SPECS
 from reporting_loader import GcsArchive, IngestLedger, ReportingLoader
 from run_lease import manual_writer_lease
 from youtube_reporting_api import ReportRef
@@ -106,34 +108,13 @@ class OnlyReport:
         return self.inner.download(ref)
 
 
-def empty_replace_script(dataset_ref: str, table: str) -> str:
-    """One transaction: verify the conflict row, delete the partition, supersede, promote."""
-    ledger = f"`{dataset_ref}.{LEDGER_TABLE}`"
-    return f"""
-BEGIN
-  DECLARE removed INT64;
-  BEGIN TRANSACTION;
-  UPDATE `{dataset_ref}.pipeline_write_mutex_reporting`
-  SET touched_at = CURRENT_TIMESTAMP()
-  WHERE mutex_name = 'reporting';
-  ASSERT @@row_count = 1 AS 'refused: reporting pipeline write mutex must contain exactly one row';
-  IF NOT EXISTS (SELECT 1 FROM {ledger} WHERE report_id = @report_id AND report_type = @report_type
-                 AND report_date = @report_date AND status = 'header_only_conflict') THEN
-    RAISE USING MESSAGE = 'refused: no header_only_conflict ledger row for that report id, type and date';
-  END IF;
-  SET removed = (SELECT COUNT(*) FROM `{dataset_ref}.{table}` WHERE report_date = @report_date);
-  DELETE FROM `{dataset_ref}.{table}` WHERE report_date = @report_date;
-  UPDATE {ledger} SET status = 'superseded', error = NULL
-  WHERE report_type = @report_type AND report_date = @report_date AND status = 'loaded';
-  UPDATE {ledger} SET status = 'header_only', error = NULL, load_source = @load_source, ingested_at = CURRENT_TIMESTAMP()
-  WHERE report_id = @report_id;
-  COMMIT TRANSACTION;
-  SELECT removed AS rows_removed;
-EXCEPTION WHEN ERROR THEN
-  ROLLBACK TRANSACTION;
-  RAISE USING MESSAGE = @@error.message;
-END;
-"""
+class DryReplacer:
+    def replace_partition(self, spec, rows, provenance):
+        print(f"[dry-run] would replace {spec.table} {rows[0]['report_date']} with {len(rows)} rows ({provenance['report_id']})")
+        return len(rows)
+
+    def empty_partition(self, spec, report_date, report_id, load_source, max_rows):
+        print(f"[dry-run] would EMPTY {spec.table} {report_date} ({report_id})")
 
 
 def main() -> int:
@@ -183,6 +164,8 @@ def main() -> int:
             bigquery.ScalarQueryParameter("report_type", "STRING", args.report_type),
             bigquery.ScalarQueryParameter("report_date", "DATE", args.report_date),
             bigquery.ScalarQueryParameter("load_source", "STRING", f"{load_source}_empty_replace"),
+            bigquery.ScalarQueryParameter("max_rows", "INT64", None),
+            bigquery.ScalarQueryParameter("held_status", "STRING", "header_only_conflict"),
         ])
         with manual_writer_lease(
             project_id=project,
@@ -222,11 +205,6 @@ def main() -> int:
 
     specs = {args.report_type: SPECS[args.report_type]} if args.report_type else None
     if args.dry_run:
-        class DryReplacer:
-            def replace_partition(self, spec, rows, provenance):
-                print(f"[dry-run] would replace {spec.table} {rows[0]['report_date']} with {len(rows)} rows ({provenance['report_id']})")
-                return len(rows)
-
         class DryLedger(IngestLedger):
             def mark(self, ref, status, **kw):
                 print(f"[dry-run] ledger {ref.report_type} {ref.report_date} {ref.report_id} -> {status}")

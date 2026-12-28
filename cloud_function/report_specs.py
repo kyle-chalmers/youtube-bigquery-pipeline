@@ -90,6 +90,15 @@ class ReportSpec:
         return TABLE_PREFIX + self.report_type
 
     @property
+    def is_sparse(self) -> bool:
+        """Empty days are routine for this type, so a small day revised to empty is believable.
+
+        Playlist reports only: on the reference channel over half their days are empty and a
+        populated one usually holds one to eight rows.
+        """
+        return self.report_type.startswith("playlist_")
+
+    @property
     def grain_columns(self) -> tuple[str, ...]:
         """Grain as table column names (date becomes report_date)."""
         return tuple("report_date" if d == "date" else d for d in self.dimensions)
